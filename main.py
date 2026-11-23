@@ -4,21 +4,19 @@ import logging
 import random
 import asyncio
 import sqlite3
-import aiohttp
-from datetime import datetime, timedelta
+from datetime import datetime
 from threading import Thread
 from flask import Flask
 
-from aiogram import Bot, Dispatcher, types, F
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup,
-    InlineKeyboardButton, ChatPermissions, LabeledPrice, PreCheckoutQuery
+    InlineKeyboardButton, LabeledPrice, PreCheckoutQuery
 )
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 
 # ==========================================
 # 0. ВЕБ-СЕРВЕР ДЛЯ РАЗВЕРТЫВАНИЯ (RENDER 24/7)
@@ -35,7 +33,7 @@ def healthz():
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
-    app.run(host='0.0.0.0', port=port)
+    app.run(host='0.0.0.0', port=port, use_reloader=False)
 
 def keep_alive():
     t = Thread(target=run_flask, daemon=True)
@@ -48,11 +46,20 @@ keep_alive()
 # ==========================================
 logging.basicConfig(level=logging.INFO)
 
-API_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN")
+API_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not API_TOKEN:
+    logging.error("BOT_TOKEN не задан в переменных окружения!")
+    sys.exit(1)
+
 MONOBANK_JAR = "https://send.monobank.ua/jar/8wVnXzoF3f"
 CARD_DETAILS = "4441 0000 0000 0000"
 OWNER_USERNAME = "nlyxx2686"
-OWNER_ID = int(os.getenv("OWNER_ID", "123456789"))
+
+try:
+    OWNER_ID = int(os.getenv("OWNER_ID", "123456789").strip())
+except ValueError:
+    logging.error("OWNER_ID должен быть целым числом!")
+    sys.exit(1)
 
 ADMIN_IDS = [OWNER_ID]
 
@@ -273,6 +280,8 @@ def get_user(user_id: int = None, username: str = ""):
     return row
 
 def update_user(user_id: int, **kwargs):
+    if not kwargs:
+        return
     fields = ", ".join([f"{k} = ?" for k in kwargs.keys()])
     values = list(kwargs.values()) + [user_id]
     cursor.execute(f"UPDATE users SET {fields} WHERE user_id = ?", values)
@@ -290,14 +299,49 @@ def is_vip(user_row) -> bool:
         return False
 
 def check_gban(user_id: int) -> bool:
-    if user_id == OWNER_ID: return False
+    if user_id == OWNER_ID:
+        return False
     cursor.execute("SELECT 1 FROM global_bans WHERE user_id = ?", (user_id,))
     return cursor.fetchone() is not None
+
+def add_gwarn(user_id: int, reason: str, by_user: str):
+    user = get_user(user_id=user_id)
+    if user and len(user) > 25 and user[25] is not None and user[25] >= 450:
+        return False, "Автоматически снят gwarn (пользователь пожертвовал >= 450 грн)!"
+
+    cursor.execute(
+        "INSERT INTO global_warns (user_id, reason, by_user) VALUES (?, ?, ?)",
+        (user_id, reason, by_user)
+    )
+    conn.commit()
+
+    cursor.execute("SELECT COUNT(*) FROM global_warns WHERE user_id = ?", (user_id,))
+    cnt = cursor.fetchone()[0]
+    update_user(user_id, gwarns=cnt)
+
+    if cnt >= 3:
+        cursor.execute(
+            "INSERT OR REPLACE INTO global_bans (user_id, reason, by_user) VALUES (?, ?, ?)",
+            (user_id, "Авто-GBAN за 3/3 GWARN", "System")
+        )
+        conn.commit()
+        return True, "3/3 GWARN! Автоматический GBAN."
+
+    return False, f"GWARN выдан! ({cnt}/3)"
 
 def log_action(user_id: int, text: str):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cursor.execute("INSERT INTO action_logs (user_id, action_text, date) VALUES (?, ?, ?)", (user_id, text, now))
     conn.commit()
+
+def needed_exp(lvl: int) -> int:
+    if lvl <= 15:
+        return 250
+    elif lvl <= 30:
+        return 1500
+    elif lvl <= 50:
+        return 10000
+    return 25000
 
 # ==========================================
 # 2. FSM СОСТОЯНИЯ И ПРАЙС-ЛИСТЫ
@@ -332,26 +376,36 @@ async def global_middleware(handler, event: Message, data):
     user_id = event.from_user.id
     username = event.from_user.username or ""
 
-    if event.chat.type in ['group', 'supergroup']:
-        cursor.execute("INSERT OR REPLACE INTO known_chats (chat_id, chat_title) VALUES (?, ?)",
-                       (event.chat.id, event.chat.title or "Group"))
+    if event.chat and event.chat.type in ['group', 'supergroup']:
+        cursor.execute(
+            "INSERT OR REPLACE INTO known_chats (chat_id, chat_title) VALUES (?, ?)",
+            (event.chat.id, event.chat.title or "Group")
+        )
         conn.commit()
 
     if event.new_chat_members:
+        me = await bot.me()
         for member in event.new_chat_members:
-            if member.id == (await bot.me()).id:
+            if member.id == me.id:
                 update_user(user_id, rank=6, role="Главный Администратор (ГА)")
-                await event.answer(f"👑 Пользователь @{username or user_id} пригласил бота в группу и автоматически получил права <b>Главного Администратора (ГА, 6 уровень)</b>!", parse_mode="HTML")
+                await event.answer(
+                    f"👑 Пользователь @{username or user_id} пригласил бота в группу и автоматически получил права <b>Главного Администратора (ГА, 6 уровень)</b>!",
+                    parse_mode="HTML"
+                )
 
     if user_id != OWNER_ID and check_gban(user_id):
         try:
-            await bot.ban_chat_member(event.chat.id, user_id)
-            await event.answer(f"🚨 Пользователь @{username or user_id} имеет <b>GBAN</b> и был удалён из чата!", parse_mode="HTML")
+            if event.chat:
+                await bot.ban_chat_member(event.chat.id, user_id)
+            await event.answer(
+                f"🚨 Пользователь @{username or user_id} имеет <b>GBAN</b> и был удалён из чата!",
+                parse_mode="HTML"
+            )
         except Exception:
             pass
         return
 
-    user = get_user(user_id=user_id, username=username)
+    get_user(user_id=user_id, username=username)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     last_cmd = event.text if event.text else "Сообщение/Медиа"
 
@@ -360,6 +414,7 @@ async def global_middleware(handler, event: Message, data):
         (now_str, last_cmd, user_id)
     )
     conn.commit()
+    log_action(user_id, f"Действие/Сообщение: {last_cmd[:50]}")
 
     return await handler(event, data)
 
@@ -371,7 +426,7 @@ async def cmd_start(message: Message, command: CommandObject):
     user_id = message.from_user.id
     username = message.from_user.username
 
-    if message.chat.type in ['group', 'supergroup'] and command.args == "owner":
+    if message.chat.type in ['group', 'supergroup'] and command and command.args == "owner":
         update_user(user_id, rank=6, role="Главный Администратор (ГА)")
         await message.answer("👑 Вы назначены Главным Администратором (ГА) этой группы за приглашение бота!")
         return
@@ -380,12 +435,12 @@ async def cmd_start(message: Message, command: CommandObject):
         return await message.answer("⚠️ У вас не установлен Username в Настройках Telegram! Установите его, чтобы пользоваться ботом.")
 
     user = get_user(user_id=user_id, username=username)
-    await message.answer(f"Привет снова, @{clean_username(username)}! Ваш баланс: {user[5]} монет.", parse_mode="Markdown")
+    await message.answer(f"Привет снова, @{clean_username(username)}! Ваш баланс: {user[5]} монет.")
 
 @dp.message(Command("stats"))
 async def cmd_stats(message: Message, command: CommandObject):
     target = message.from_user
-    if command.args:
+    if command and command.args:
         arg = command.args.split()[0]
         u_row = get_user(user_id=int(arg)) if arg.isdigit() else get_user(username=clean_username(arg))
         if not u_row:
@@ -394,20 +449,21 @@ async def cmd_stats(message: Message, command: CommandObject):
         u_row = get_user(user_id=target.id, username=target.username or "")
 
     uid, uname, lang, rank, roles, coins, exp, level, rep, streak, last_bonus, rep_given, last_rep, vip, msgs, duels, nickname, muted, rep_muted, warns, gwarns, role, zdkd, l_active, l_cmd, d_uah, d_stars, a_date, a_by, p_role = u_row[:30]
-    
-    text = (
-        f"📊 <b>Статистика пользователя @{uname or uid}:</b>
+    vip_status = f"Активен до {vip}" if is_vip(u_row) else "Отсутствует"
 
-"
-        f"💰 Монеты: <b>{coins}</b>
-"
-        f"🏷 Кастомный ник: <b>{nickname or 'Не установлен'}</b>
-"
-        f"📈 Уровень: <b>{level}</b> (EXP: {exp})
-"
-        f"🛡 Админ-права / Роль: <b>{role}</b> (Ранг: {rank})
-"
-        f"🛒 Купленная роль: <b>{p_role if p_role != '0' else 'Отсутствует'}</b>"
+    text = (
+        f"📊 <b>Статистика пользователя @{uname or uid}:</b>\n\n"
+        f"💰 Монеты: <b>{coins}</b>\n"
+        f"🏷 Кастомный ник: <b>{nickname or 'Не установлен'}</b>\n"
+        f"📈 Уровень: <b>{level}</b> (EXP: {exp})\n"
+        f"🛡 Админ-права / Роль: <b>{role}</b> (Ранг: {rank})\n"
+        f"🛒 Купленная роль: <b>{p_role if p_role != '0' else 'Отсутствует'}</b>\n"
+        f"👑 VIP-статус: <b>{vip_status}</b>\n"
+        f"⭐ Донаты (UAH): <b>{d_uah} грн</b> | Звезд: <b>{d_stars}</b> ★\n"
+        f"⚠️ GWARN: <b>{gwarns}/3</b>\n"
+        f"💬 Сообщений написано: <b>{msgs}</b>\n"
+        f"⚔️ Побед в дуэлях: <b>{duels}</b>\n"
+        f"💖 Репутация: <b>{rep}</b>"
     )
     await message.answer(text, parse_mode="HTML")
 
@@ -423,11 +479,14 @@ async def cmd_pin(message: Message):
 
 @dp.message(Command("shop"))
 async def cmd_shop(message: Message, command: CommandObject):
-    args = command.args.split() if command.args else []
+    args = command.args.split() if (command and command.args) else []
     if not args or not args[0].isdigit():
-        return await message.answer("🛍 <b>Магазин:</b> обмен монет на EXP (курс: 1 EXP = 100 монет).
-Использование: <code>/shop [количество_exp]</code>", parse_mode="HTML")
-    
+        return await message.answer(
+            "🛍 <b>Магазин:</b> обмен монет на EXP (курс: 1 EXP = 100 монет).\n"
+            "Использование: <code>/shop [количество_exp]</code>",
+            parse_mode="HTML"
+        )
+
     exp_buy = int(args[0])
     cost = exp_buy * 100
     uid = message.from_user.id
@@ -439,12 +498,6 @@ async def cmd_shop(message: Message, command: CommandObject):
     new_coins = user[5] - cost
     new_exp = user[6] + exp_buy
     lvl = user[7]
-
-    def needed_exp(l):
-        if l <= 15: return 250
-        elif l <= 30: return 1500
-        elif l <= 50: return 10000
-        return 25000
 
     need = needed_exp(lvl)
     while new_exp >= need:
@@ -460,9 +513,9 @@ async def cmd_snick(message: Message, command: CommandObject):
     user = get_user(user_id=message.from_user.id)
     if user[3] < 2:
         return await message.answer("❌ Доступно со 2+ ранга.")
-    if not message.reply_to_message or not command.args:
+    if not message.reply_to_message or not (command and command.args):
         return await message.answer("⚠️ Ответьте на сообщение пользователя и укажите ник: <code>/snick [ник]</code>", parse_mode="HTML")
-    
+
     target_id = message.reply_to_message.from_user.id
     nick = command.args
     update_user(target_id, custom_nickname=nick)
@@ -494,12 +547,9 @@ async def cmd_staff(message: Message):
     rows = cursor.fetchall()
     if not rows:
         return await message.answer("🛡️ Администрация 4+ ранга не найдена.")
-    text = "🛡️ <b>Администрация (4+ ранг):</b>
-
-"
+    text = "🛡️ <b>Администрация (4+ ранг):</b>\n\n"
     for r in rows:
-        text += f"• @{r[0] or r[1]} — {r[2]} (Ранг {r[3]})
-"
+        text += f"• @{r[0] or r[1]} — {r[2]} (Ранг {r[3]})\n"
     await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("eshop"))
@@ -513,14 +563,12 @@ async def cmd_myadm(message: Message):
         return await message.answer("❌ Доступно с 10 ранга.")
     cursor.execute("SELECT user_id, username, role, rank, assigned_date, assigned_by FROM users WHERE rank >= 8 ORDER BY rank DESC")
     rows = cursor.fetchall()
-    text = "👑 <b>Администрация 8-10 рангов:</b>
-
-"
+    text = "👑 <b>Администрация 8-10 рангов:</b>\n\n"
     for r in rows:
-        text += f"• @{r[1] or r[0]} (ID: <code>{r[0]}</code>) | {r[2]} (Ранг {r[3]})
-  Поставлен: {r[4] or 'Не указано'} | Кем: {r[5] or 'Система'}
-
-"
+        text += (
+            f"• @{r[1] or r[0]} (ID: <code>{r[0]}</code>) | {r[2]} (Ранг {r[3]})\n"
+            f"  Поставлен: {r[4] or 'Не указано'} | Кем: {r[5] or 'Система'}\n\n"
+        )
     await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("vlist"))
@@ -532,31 +580,24 @@ async def cmd_vlist(message: Message):
     rows = cursor.fetchall()
     if not rows:
         return await message.answer("💎 Нет VIP пользователей.")
-    text = "💎 <b>Список VIP:</b>
-
-"
+    text = "💎 <b>Список VIP:</b>\n\n"
     for r in rows:
         uid, uname, v_date = r
         cursor.execute("SELECT price, currency, period, reason, date FROM vip_history WHERE user_id = ? ORDER BY id DESC LIMIT 1", (uid,))
         h = cursor.fetchone()
         if h:
-            text += f"• @{uname or uid} | С {h[5]} по {v_date} | За что: {h[4] or 'Покупка'} ({h[2]} {h[3]})
-"
+            text += f"• @{uname or uid} | С {h[4]} по {v_date} | За что: {h[3] or 'Покупка'} ({h[0]} {h[1]})\n"
         else:
-            text += f"• @{uname or uid} | До: {v_date}
-"
+            text += f"• @{uname or uid} | До: {v_date}\n"
     await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("donatslist"))
 async def cmd_donatslist(message: Message):
     cursor.execute("SELECT username, user_id, total_donated_uah, total_donated_stars FROM users ORDER BY total_donated_uah DESC LIMIT 10")
     rows = cursor.fetchall()
-    text = "🏆 <b>Топ-10 донатеров:</b>
-
-"
+    text = "🏆 <b>Топ-10 донатеров:</b>\n\n"
     for idx, r in enumerate(rows, 1):
-        text += f"{idx}. @{r[0] or r[1]} — {r[2]} грн | {r[3]} ⭐️
-"
+        text += f"{idx}. @{r[0] or r[1]} — {r[2]} грн | {r[3]} ⭐️\n"
     await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("news"))
@@ -564,16 +605,14 @@ async def cmd_news(message: Message):
     cursor.execute("SELECT news_text FROM global_news_table ORDER BY id DESC LIMIT 1")
     row = cursor.fetchone()
     news = row[0] if row else "Правила не установлены."
-    await message.answer(f"📜 <b>Правила бота:</b>
-
-{news}", parse_mode="HTML")
+    await message.answer(f"📜 <b>Правила бота:</b>\n\n{news}", parse_mode="HTML")
 
 @dp.message(Command("Global_news"))
 async def cmd_global_news(message: Message, command: CommandObject):
     user = get_user(user_id=message.from_user.id)
     if user[3] < 10:
         return await message.answer("❌ Доступно с 10 ранга.")
-    if not command.args:
+    if not (command and command.args):
         return await message.answer("⚠️ Укажите текст правил.")
     cursor.execute("INSERT INTO global_news_table (news_text) VALUES (?)", (command.args,))
     conn.commit()
@@ -590,7 +629,7 @@ async def cmd_dpromo(message: Message, command: CommandObject):
 async def cmd_buy_role(message: Message, command: CommandObject):
     uid = message.from_user.id
     user = get_user(user_id=uid)
-    if not command.args:
+    if not (command and command.args):
         return await message.answer("🛍 Покупка роли стоит 5000 монет. Использование: <code>/Buy_role [название]</code>", parse_mode="HTML")
     role_name = command.args
     cost = 5000
@@ -608,24 +647,26 @@ async def cmd_bonus(message: Message):
         return await message.answer("⏳ Вы уже получили бонус сегодня!")
 
     streak = user[9] + 1 if user[10] and (datetime.now() - datetime.strptime(user[10], "%Y-%m-%d")).days == 1 else 1
-    
+
     if random.random() < 0.00001:
         coins = random.randint(2001, 15000)
     else:
         coins = random.randint(100, 2000)
-    
+
     exp = random.randint(150, 7500)
     update_user(uid, coins=user[5] + coins, exp=user[6] + exp, streak=streak, last_bonus=today)
-    await message.answer(f"🎁 Бонус получен! 🔥 Серия: {streak} дней
-💰 Монеты: +{coins}
-📈 EXP: +{exp}")
+    await message.answer(
+        f"🎁 Бонус получен! 🔥 Серия: {streak} дней\n"
+        f"💰 Монеты: +{coins}\n"
+        f"📈 EXP: +{exp}"
+    )
 
 @dp.message(Command("gbonus"))
 async def cmd_gbonus(message: Message, command: CommandObject):
     user = get_user(user_id=message.from_user.id)
     if user[3] < 8:
         return await message.answer("❌ Доступно с 8+ ранга.")
-    if not command.args or not command.args.isdigit():
+    if not (command and command.args) or not command.args.isdigit():
         return await message.answer("⚠️ Укажите сумму: <code>/gbonus [сумма]</code>", parse_mode="HTML")
     amt = int(command.args)
     cursor.execute("UPDATE users SET coins = coins + ?", (amt,))
@@ -634,7 +675,7 @@ async def cmd_gbonus(message: Message, command: CommandObject):
 
 @dp.message(Command("duel"))
 async def cmd_duel(message: Message, command: CommandObject):
-    if not message.reply_to_message or not command.args or not command.args.isdigit():
+    if not message.reply_to_message or not (command and command.args) or not command.args.isdigit():
         return await message.answer("⚠️ Использование: ответьте на сообщение и укажите ставку <code>/duel 100</code> (10-500, с VIP до 1000)", parse_mode="HTML")
     bet = int(command.args)
     u1_id = message.from_user.id
@@ -660,7 +701,7 @@ async def cmd_duel(message: Message, command: CommandObject):
 async def cb_duel_play(callback: CallbackQuery):
     _, _, u1_str, u2_str, bet_str = callback.data.split("_")
     u1_id, u2_id, bet = int(u1_str), int(u2_str), int(bet_str)
-    
+
     if callback.from_user.id not in [u1_id, u2_id]:
         return await callback.answer("❌ Вы не участник этой дуэли!", show_alert=True)
 
@@ -689,41 +730,47 @@ async def cmd_gban(message: Message, command: CommandObject):
     user = get_user(user_id=message.from_user.id)
     if user[3] < 9:
         return await message.answer("❌ Доступно с 9+ ранга.")
-    args = command.args.split(maxsplit=1) if command.args else []
+    args = command.args.split(maxsplit=1) if (command and command.args) else []
     if not args:
         return await message.answer("⚠️ Использование: <code>/Gban @username [причина]</code>", parse_mode="HTML")
     target_raw, reason = args[0], (args[1] if len(args) > 1 else "Нарушение")
     target = get_user(user_id=int(target_raw)) if target_raw.isdigit() else get_user(username=clean_username(target_raw))
     if not target:
         return await message.answer("❌ Пользователь не найден.")
-    cursor.execute("INSERT OR REPLACE INTO global_bans (user_id, reason, by_user) VALUES (?, ?, ?)", (target[0], reason, message.from_user.username))
+    by_who = message.from_user.username or str(message.from_user.id)
+    cursor.execute("INSERT OR REPLACE INTO global_bans (user_id, reason, by_user) VALUES (?, ?, ?)", (target[0], reason, by_who))
     conn.commit()
-    await message.answer(f"🚨 Пользователь @{target[1] or target[0]} получил GBAN.
-Причина: {reason}")
+    log_action(message.from_user.id, f"Выдал GBAN @{target[1] or target[0]}: {reason}")
+    await message.answer(f"🚨 Пользователь @{target[1] or target[0]} получил GBAN.\nПричина: {reason}")
 
 @dp.message(Command("Gwarn"))
 async def cmd_gwarn(message: Message, command: CommandObject):
     user = get_user(user_id=message.from_user.id)
     if user[3] < 8:
         return await message.answer("❌ Доступно с 8+ ранга.")
-    args = command.args.split(maxsplit=1) if command.args else []
+    args = command.args.split(maxsplit=1) if (command and command.args) else []
     if not args:
         return await message.answer("⚠️ Использование: <code>/Gwarn @username [причина]</code>", parse_mode="HTML")
     target_raw, reason = args[0], (args[1] if len(args) > 1 else "Нарушение")
     target = get_user(user_id=int(target_raw)) if target_raw.isdigit() else get_user(username=clean_username(target_raw))
     if not target:
         return await message.answer("❌ Пользователь не найден.")
-    cursor.execute("INSERT INTO global_warns (user_id, reason, by_user) VALUES (?, ?, ?)", (target[0], reason, message.from_user.username))
-    conn.commit()
-    await message.answer(f"⚠️ Пользователю @{target[1] or target[0]} выдан GWARN.
-Причина: {reason}")
+
+    by_who = message.from_user.username or str(message.from_user.id)
+    is_banned, status_text = add_gwarn(target[0], reason, by_who)
+    log_action(message.from_user.id, f"Выдал GWARN @{target[1] or target[0]}: {reason}")
+    prefix = "🚨" if is_banned else "⚠️"
+    await message.answer(
+        f"{prefix} Пользователю @{target[1] or target[0]}: <b>{status_text}</b>\nПричина: {reason}",
+        parse_mode="HTML"
+    )
 
 @dp.message(Command("Give_money"))
 async def cmd_give_money(message: Message, command: CommandObject):
     user = get_user(user_id=message.from_user.id)
     if user[3] < 10:
         return await message.answer("❌ Доступно с 10 ранга.")
-    args = command.args.split(maxsplit=2) if command.args else []
+    args = command.args.split(maxsplit=2) if (command and command.args) else []
     if len(args) < 2:
         return await message.answer("⚠️ Использование: <code>/Give_money @username [количество] [причина]</code>", parse_mode="HTML")
     target_raw, amt_str = args[0], args[1]
@@ -735,15 +782,15 @@ async def cmd_give_money(message: Message, command: CommandObject):
     if not target:
         return await message.answer("❌ Пользователь не найден.")
     update_user(target[0], coins=target[5] + amt)
-    await message.answer(f"✅ Пользователю @{target[1] or target[0]} выдано {amt} монет.
-Причина: {reason}")
+    log_action(message.from_user.id, f"Выдал {amt} монет @{target[1] or target[0]}: {reason}")
+    await message.answer(f"✅ Пользователю @{target[1] or target[0]} выдано {amt} монет.\nПричина: {reason}")
 
 @dp.message(Command("unsetzam"))
 async def cmd_unsetzam(message: Message, command: CommandObject):
     user = get_user(user_id=message.from_user.id)
     if user[3] < 10:
         return await message.answer("❌ Доступно с 10 ранга.")
-    args = command.args.split(maxsplit=1) if command.args else []
+    args = command.args.split(maxsplit=1) if (command and command.args) else []
     if not args:
         return await message.answer("⚠️ Использование: <code>/unsetzam @username [причина]</code>", parse_mode="HTML")
     raw, reason = args[0], (args[1] if len(args) > 1 else "Не указана")
@@ -751,15 +798,14 @@ async def cmd_unsetzam(message: Message, command: CommandObject):
     if not target:
         return await message.answer("❌ Пользователь не найден.")
     update_user(target[0], rank=0, role='User')
-    await message.answer(f"📉 С пользователя @{target[1] or target[0]} снят 9 ранг.
-Причина: {reason}")
+    await message.answer(f"📉 С пользователя @{target[1] or target[0]} снят 9 ранг.\nПричина: {reason}")
 
 @dp.message(Command("unsetadm"))
 async def cmd_unsetadm(message: Message, command: CommandObject):
     user = get_user(user_id=message.from_user.id)
     if user[3] < 9:
         return await message.answer("❌ Доступно с 9 ранга.")
-    args = command.args.split(maxsplit=1) if command.args else []
+    args = command.args.split(maxsplit=1) if (command and command.args) else []
     if not args:
         return await message.answer("⚠️ Использование: <code>/unsetadm @username [причина]</code>", parse_mode="HTML")
     raw, reason = args[0], (args[1] if len(args) > 1 else "Не указана")
@@ -767,14 +813,11 @@ async def cmd_unsetadm(message: Message, command: CommandObject):
     if not target:
         return await message.answer("❌ Пользователь не найден.")
     update_user(target[0], rank=0, role='User')
-    await message.answer(f"📉 С пользователя @{target[1] or target[0]} снят 8 ранг.
-Причина: {reason}")
+    await message.answer(f"📉 С пользователя @{target[1] or target[0]} снят 8 ранг.\nПричина: {reason}")
 
 @dp.message(Command("tops"))
 async def cmd_tops(message: Message):
-    text = "🌐 <b>Межгрупповые топы проекта:</b>
-
-"
+    text = "🌐 <b>Межгрупповые топы проекта:</b>\n\n"
     for title, query in [
         ("🔥 По серии /bonus:", "SELECT username, streak FROM users ORDER BY streak DESC LIMIT 5"),
         ("💰 По монетам:", "SELECT username, coins FROM users ORDER BY coins DESC LIMIT 5"),
@@ -783,13 +826,10 @@ async def cmd_tops(message: Message):
     ]:
         cursor.execute(query)
         rows = cursor.fetchall()
-        text += f"{title}
-"
+        text += f"{title}\n"
         for r in rows:
-            text += f"• @{r[0] or 'нет'} — {r[1]}
-"
-        text += "
-"
+            text += f"• @{r[0] or 'нет'} — {r[1]}\n"
+        text += "\n"
     await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("zayavka"))
@@ -801,42 +841,38 @@ async def cmd_zayavka(message: Message):
     tex_count = cursor.fetchone()[0]
     cursor.execute("SELECT COUNT(*) FROM obgban_requests")
     ban_count = cursor.fetchone()[0]
-    await message.answer(f"📋 <b>Активные заявки:</b>
-• На техника: {tex_count} (/Tlist)
-• Обжалований GBAN: {ban_count}", parse_mode="HTML")
+    await message.answer(
+        f"📋 <b>Активные заявки:</b>\n"
+        f"• На техника: {tex_count} (/Tlist)\n"
+        f"• Обжалований GBAN: {ban_count}",
+        parse_mode="HTML"
+    )
 
 @dp.message(Command("Flogs"))
 async def cmd_flogs(message: Message, command: CommandObject):
     user = get_user(user_id=message.from_user.id)
     if user[3] < 8:
         return await message.answer("❌ Доступно с 8+ ранга.")
-    if not command.args:
+    if not (command and command.args):
         return await message.answer("⚠️ Укажите пользователя: <code>/Flogs user_id/@username</code>", parse_mode="HTML")
     raw = command.args.split()[0]
     t = get_user(user_id=int(raw)) if raw.isdigit() else get_user(username=clean_username(raw))
     if not t:
         return await message.answer("❌ Пользователь не найден.")
-    
+
     uid, uname = t[0], t[1]
     cursor.execute("SELECT action_text, date FROM action_logs WHERE user_id = ? ORDER BY id DESC LIMIT 25", (uid,))
     actions = cursor.fetchall()
 
     text = (
-        f"📋 <b>Лог пользователя @{uname or uid}:</b>
-"
-        f"🆔 ID: <code>{uid}</code> | Ник: {t[16] or 'Нет'}
-"
-        f"💰 Монеты: {t[5]} | Уровень: {t[7]} (EXP: {t[6]})
-"
-        f"🛡 Ранг: {t[3]} ({t[21]})
-
-"
-        f"📜 <b>Последние действия (до 25):</b>
-"
+        f"📋 <b>Лог пользователя @{uname or uid}:</b>\n"
+        f"🆔 ID: <code>{uid}</code> | Ник: {t[16] or 'Нет'}\n"
+        f"💰 Монеты: {t[5]} | Уровень: {t[7]} (EXP: {t[6]})\n"
+        f"🛡 Ранг: {t[3]} ({t[21]})\n\n"
+        f"📜 <b>Последние действия (до 25):</b>\n"
     )
     for act in actions:
-        text += f"• [{act[1]}] {act[0]}
-"
+        text += f"• [{act[1]}] {act[0]}\n"
     await message.answer(text[:4000], parse_mode="HTML")
 
 @dp.message(Command("Tlist"))
@@ -848,12 +884,9 @@ async def cmd_tlist(message: Message):
     rows = cursor.fetchall()
     if not rows:
         return await message.answer("🛠 Техников нет.")
-    text = "🛠 <b>Список техников:</b>
-
-"
+    text = "🛠 <b>Список техников:</b>\n\n"
     for r in rows:
-        text += f"• @{r[1] or 'нет'} (ID: <code>{r[0]}</code>) | Назначен: {r[2] or 'Не указано'}
-"
+        text += f"• @{r[1] or 'нет'} (ID: <code>{r[0]}</code>) | Назначен: {r[2] or 'Не указано'}\n"
     await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("GAlist"))
@@ -865,12 +898,9 @@ async def cmd_ga_list(message: Message):
     rows = cursor.fetchall()
     if not rows:
         return await message.answer("👑 ГА отсутствуют.")
-    text = "👑 <b>Список Главных Администраторов (ГА):</b>
-
-"
+    text = "👑 <b>Список Главных Администраторов (ГА):</b>\n\n"
     for r in rows:
-        text += f"• @{r[1] or 'нет'} (ID: <code>{r[0]}</code>) | Назначен: {r[2] or 'Не указано'}
-"
+        text += f"• @{r[1] or 'нет'} (ID: <code>{r[0]}</code>) | Назначен: {r[2] or 'Не указано'}\n"
     await message.answer(text, parse_mode="HTML")
 
 @dp.message(Command("Blago"))
@@ -879,21 +909,20 @@ async def cmd_blago(message: Message):
         [InlineKeyboardButton(text="💳 Донат в ГРН", callback_data="blago_uah")],
         [InlineKeyboardButton(text="⭐️ Донат в Stars", callback_data="blago_stars")]
     ])
-    await message.answer("❤️ <b>Поддержка проекта и разработчика</b>
-Выберите валюту для доната:", reply_markup=kb, parse_mode="HTML")
+    await message.answer(
+        "❤️ <b>Поддержка проекта и разработчика</b>\n"
+        "Выберите валюту для доната:",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
 
 @dp.callback_query(F.data == "blago_uah")
 async def blago_uah_callback(callback: CallbackQuery, state: FSMContext):
     await callback.message.edit_text(
-        f"💳 <b>Оплата в ГРН</b>
-
-Банка Monobank:
-🔗 {MONOBANK_JAR}
-
-"
-        f"⚠️ <b>Обязательно</b> укажите ваш @Username или User ID в комментарии к платежу!
-
-"
+        f"💳 <b>Оплата в ГРН</b>\n\n"
+        f"Банка Monobank:\n"
+        f"🔗 {MONOBANK_JAR}\n\n"
+        f"⚠️ <b>Обязательно</b> укажите ваш @Username или User ID в комментарии к платежу!\n\n"
         f"Отправьте ваш @username или user_id ответным сообщением сюда для подтверждения:",
         parse_mode="HTML"
     )
@@ -901,12 +930,14 @@ async def blago_uah_callback(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(BlagoState.waiting_for_username)
 async def process_blago_username(message: Message, state: FSMContext):
-    uname_or_id = message.text.strip()
+    uname_or_id = (message.text or "").strip()
     uid = message.from_user.id
     date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    cursor.execute("INSERT INTO blago_requests (user_id, username, amount, currency, status, date) VALUES (?, ?, ?, ?, 'pending', ?)",
-                   (uid, uname_or_id, "ГРН (на банку)", "грн", date_str))
+    cursor.execute(
+        "INSERT INTO blago_requests (user_id, username, amount, currency, status, date) VALUES (?, ?, ?, ?, 'pending', ?)",
+        (uid, uname_or_id, "ГРН (на банку)", "грн", date_str)
+    )
     conn.commit()
     req_id = cursor.lastrowid
     await state.clear()
@@ -915,9 +946,13 @@ async def process_blago_username(message: Message, state: FSMContext):
     cursor.execute("SELECT user_id FROM users WHERE rank >= 10")
     for row in cursor.fetchall():
         try:
-            await bot.send_message(row[0], f"❤️ <b>Новый донат (ГРН) (#{req_id})!</b>
-От: {uname_or_id} (ID: {uid})
-Проверьте банку и подтвердите через /BL", parse_mode="HTML")
+            await bot.send_message(
+                row[0],
+                f"❤️ <b>Новый донат (ГРН) (#{req_id})!</b>\n"
+                f"От: {uname_or_id} (ID: {uid})\n"
+                f"Проверьте банку и подтвердите через /BL",
+                parse_mode="HTML"
+            )
         except Exception:
             pass
 
@@ -934,9 +969,7 @@ async def blago_stars_callback(callback: CallbackQuery):
         buttons.append(row)
 
     await callback.message.edit_text(
-        "⭐️ <b>Выберите количество Звезд для доната:</b>
-
-"
+        "⭐️ <b>Выберите количество Звезд для доната:</b>\n\n"
         "<i>При нажатии откроется официальное окно оплаты Telegram.</i>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode="HTML"
@@ -964,9 +997,21 @@ async def process_pre_checkout_query(pre_checkout_query: PreCheckoutQuery):
 
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: Message):
+    payment = message.successful_payment
+    stars_paid = payment.total_amount if payment and payment.currency == "XTR" else 0
+    if stars_paid > 0:
+        u = get_user(user_id=message.from_user.id, username=message.from_user.username or "")
+        update_user(message.from_user.id, total_donated_stars=(u[26] or 0) + stars_paid)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        cursor.execute(
+            "INSERT INTO donats_history (user_id, username, type, amount, currency, date) VALUES (?, ?, ?, ?, ?, ?)",
+            (message.from_user.id, clean_username(message.from_user.username or ""), "stars", str(stars_paid), "XTR", now_str)
+        )
+        conn.commit()
     await message.answer("✅ Спасибо за успешную оплату через Telegram Stars! Донат зачислен.")
 
 async def main():
+    await bot.delete_webhook(drop_pending_updates=False)
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
